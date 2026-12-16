@@ -150,7 +150,7 @@ class SyncPredictRequest(BaseModel):
     horizon_weeks: int = Field(default=4, ge=1, le=52, description="Jumlah minggu ke depan untuk baris tabel forecasts Supabase")
     test_months: int = Field(default=4, ge=2, le=8)
     weight_window_months: int = Field(default=6, ge=1, le=31)
-    force_include_last_month: bool = Field(default=True)
+    force_include_last_month: bool = Field(default=False)
     model_type: Literal["hybrid_xgboost", "pure_xgboost", "random_forest", "ridge_regression"] = Field(
         default="hybrid_xgboost"
     )

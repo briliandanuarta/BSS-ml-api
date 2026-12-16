@@ -230,8 +230,7 @@ def build_hierarchical_matrices(
     force_include_last_month: bool = True
 ) -> Dict[str, Any]:
     """
-    Memisahkan Completed Months vs Ongoing Month (jika bulan terakhir belum mencapai tanggal 25
-    dan force_include_last_month=False), lalu membentuk:
+    Memisahkan Completed Months vs bulan kalender aktif (kecuali force_include_last_month=True), lalu membentuk:
     - national_monthly_df: Deret waktu bulanan Nasional (Top-Level)
     - branch_monthly_matrix: Matriks [Bulan x 22 Cabang] dengan imputasi 0 untuk bulan tanpa PO
     - branch_stats: Statistik historis & rata-rata Lead Time tiap cabang
@@ -242,9 +241,10 @@ def build_hierarchical_matrices(
 
     max_date: pd.Timestamp = clean_df["PO_DATE_DT"].max()
     last_ym = max_date.strftime("%Y-%m")
+    current_ym = datetime.utcnow().strftime("%Y-%m")
 
-    # Determine if the last month is still an incomplete ongoing month
-    is_last_month_complete = (max_date.day >= 25) or force_include_last_month
+    # A calendar month still in progress is excluded from training, regardless of day-of-month.
+    is_last_month_complete = force_include_last_month or last_ym < current_ym
 
     ongoing_df = pd.DataFrame()
     if not is_last_month_complete:

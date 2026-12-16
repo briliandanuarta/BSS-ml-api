@@ -19,6 +19,8 @@ from .data_processor import (
 from .inventory import compute_pareto_and_inventory_plan
 from .model import TopDownForecastingEngine
 from .schemas import PORecordInput, PredictRequest, SyncPredictRequest, TrainRequest
+from .schemas import SupabaseInventoryItem, SupabasePORecord
+from .supabase_source import get_latest_results, load_operational_source, persist_results
 
 app = FastAPI(
     title="Hierarchical ML Forecasting & Inventory Optimization API (RS Siloam)",
@@ -46,6 +48,8 @@ def verify_api_key(x_api_key: Optional[str] = Header(default=None, alias="X-API-
     """
     expected_key = os.getenv("ML_API_KEY", "").strip()
     if not expected_key:
+        if os.getenv("RAILWAY_ENVIRONMENT"):
+            raise HTTPException(status_code=503, detail="Konfigurasi autentikasi ML API belum tersedia.")
         return
     if not x_api_key or not secrets.compare_digest(x_api_key.strip(), expected_key):
         raise HTTPException(status_code=401, detail="Unauthorized: X-API-Key tidak valid atau tidak disertakan.")
@@ -415,8 +419,7 @@ def _compute_rop_status(current_stock: int, reorder_point: int, safety_stock: in
     return "AMAN"
 
 
-@app.post("/api/v1/sync-predict", tags=["Supabase Web Integration"], dependencies=[Depends(verify_api_key)])
-def sync_predict_for_supabase(req: SyncPredictRequest = SyncPredictRequest()):
+def _compute_sync_for_supabase(req: SyncPredictRequest):
     """
     Endpoint Bridge Khusus untuk Next.js + Supabase (Project Web Teman Anda):
     1. Menerima array PO dari tabel `purchase_orders` & stok dari `inventory` Supabase (atau memakai Excel lokal jika kosong).
@@ -679,3 +682,117 @@ def sync_predict_for_supabase(req: SyncPredictRequest = SyncPredictRequest()):
         }
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Gagal menjalankan sync-predict: {str(e)}")
+
+
+@app.post("/api/v1/sync-predict", tags=["Supabase Web Integration"], dependencies=[Depends(verify_api_key)])
+def sync_predict_for_supabase(req: SyncPredictRequest = SyncPredictRequest()):
+    """Read production source data in Railway, compute all products, then commit one snapshot."""
+    try:
+        usage_rows, inventory_rows, source_counts, branch_catalog = load_operational_source()
+        by_product: Dict[str, List[Dict[str, Any]]] = {}
+        for row in usage_rows:
+            model_sku = row.get("model_sku")
+            if model_sku is None:
+                raise RuntimeError(f"SKU {row['sku']} belum didukung model forecast.")
+            by_product.setdefault(row["product_id"], []).append({**row, "model_sku": model_sku})
+        if not by_product:
+            raise RuntimeError("Tidak ada produk dengan histori demand yang dapat diproses.")
+
+        all_forecasts: List[Dict[str, Any]] = []
+        all_accuracy: List[Dict[str, Any]] = []
+        all_rop: List[Dict[str, Any]] = []
+        model_used = ""
+        datasets = []
+        for product_id, rows in by_product.items():
+            model_sku = rows[0]["model_sku"]
+            product_info = rows[0]["product"]
+            records = [SupabasePORecord(
+                po_date=row["date"], delivery_date=None, no_po=row["usage_id"], branch_id=row["branch_id"],
+                branch_name=row["branch_name"], product_id=product_id, sku=row["model_sku"], qty=row["quantity"], state="Invoice",
+            ) for row in rows]
+            stock_by_branch = {row["branch_id"]: row for row in inventory_rows if row["product_id"] == product_id}
+            for row in rows:
+                stock_by_branch.setdefault(row["branch_id"], {
+                    "product_id": product_id, "branch_id": row["branch_id"], "branch_name": row["branch_name"],
+                    "sku": row["sku"], "current_stock": 0, "lead_time_days": row["lead_time_days"],
+                })
+            stock = [SupabaseInventoryItem(**row) for row in stock_by_branch.values()]
+            sub_request = req.model_copy(update={"records": records, "inventory": stock, "sku_filter": model_sku, "demand_source": "USAGE", "force_include_last_month": False})
+            result = _compute_sync_for_supabase(sub_request)
+            if not result.get("supabase_forecasts") or not result.get("supabase_reorder_points"):
+                raise RuntimeError(f"Model tidak menghasilkan forecast dan ROP untuk produk {product_id}.")
+            known_branches = {row["branch_id"] for row in rows} | {row["branch_id"] for row in stock}
+            result["supabase_forecasts"] = [item for item in result["supabase_forecasts"] if item.get("hierarchy_level") == "PRODUCT" or item.get("branch_id") in known_branches]
+            result["supabase_reorder_points"] = [item for item in result["supabase_reorder_points"] if item.get("branch_id") in known_branches]
+            for item in result["supabase_forecasts"] + result["supabase_forecast_accuracy"] + result["supabase_reorder_points"]:
+                item["product"] = product_info
+            all_forecasts.extend(result["supabase_forecasts"])
+            all_accuracy.extend(result["supabase_forecast_accuracy"])
+            all_rop.extend(result["supabase_reorder_points"])
+            datasets.append(result.get("dataset_info", {}))
+            model_used = result.get("model_used") or model_used
+
+        # Pareto is national and based only on the same operational USAGE source.
+        branch_totals: Dict[str, Dict[str, Any]] = {}
+        for branch in branch_catalog:
+            branch_totals[branch["branch_id"]] = {"branch_name": branch["branch_name"], "quantity": 0, "count": 0}
+        for row in usage_rows:
+            item = branch_totals.setdefault(row["branch_id"], {"branch_name": row["branch_name"], "quantity": 0, "count": 0})
+            item["quantity"] += row["quantity"]
+            item["count"] += 1
+        ranked = sorted(branch_totals.items(), key=lambda pair: (-pair[1]["quantity"], pair[1]["branch_name"]))
+        total_quantity = sum(item["quantity"] for _, item in ranked) or 1
+        cumulative = 0.0
+        pareto: List[Dict[str, Any]] = []
+        pareto_class_by_branch: Dict[str, str] = {}
+        for rank, (branch_id, item) in enumerate(ranked, start=1):
+            share = item["quantity"] / total_quantity * 100
+            cumulative += share
+            cls = "C" if item["quantity"] <= 0 else "A" if cumulative - share < 80 else "B" if cumulative - share < 95 else "C"
+            pareto_class_by_branch[branch_id] = cls
+            branch_rop = [row for row in all_rop if row.get("branch_id") == branch_id]
+            pareto.append({
+                "pareto_rank": rank, "branch_id": branch_id, "branch_name": item["branch_name"],
+                "historical_po_count": item["count"], "historical_total_qty": item["quantity"],
+                "pareto_share_pct": round(share, 4), "pareto_cumulative_pct": round(cumulative, 4),
+                "pareto_class": cls, "service_level_pct": None,
+                "predicted_monthly_qty": sum(int(float(row.get("demand_forecast") or 0)) for row in branch_rop),
+                "avg_lead_time_days": max((float(row.get("lead_time") or 0) for row in branch_rop), default=0),
+                "safety_stock_qty": sum(int(float(row.get("safety_stock") or 0)) for row in branch_rop),
+                "reorder_point_qty": sum(int(float(row.get("reorder_point") or 0)) for row in branch_rop),
+            })
+        for row in all_rop:
+            branch_id = row.get("branch_id")
+            row["pareto_class"] = pareto_class_by_branch.get(branch_id, "C")
+            params = row.setdefault("calculation_parameters", {})
+            if isinstance(params, dict):
+                params["pareto_class"] = row["pareto_class"]
+
+        results = {
+            "status": "SUCCEEDED", "model": model_used, "model_used": model_used, "sku_filter": "ALL", "demand_source": "USAGE",
+            "data_source_mode": "SUPABASE_USAGE", "dataset_info": {"products": len(by_product), "usage_rows": len(usage_rows), "total_branches": len(branch_totals), "products_dataset": datasets},
+            "pareto_abc": pareto, "supabase_forecasts": all_forecasts,
+            "supabase_forecast_accuracy": all_accuracy, "supabase_reorder_points": all_rop,
+        }
+        run_id = persist_results(results, model_used or "hybrid_xgboost", "USAGE", source_counts)
+        results["run_id"] = run_id
+        results["completed_at"] = datetime.utcnow().isoformat() + "Z"
+        results["counts"] = {"forecasts": len(all_forecasts), "forecast_accuracy": len(all_accuracy), "reorder_points": len(all_rop)}
+        return results
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Sinkronisasi ML gagal; snapshot terakhir tetap dipertahankan. {exc}") from None
+
+
+@app.get("/api/v1/results", tags=["Supabase Web Integration"], dependencies=[Depends(verify_api_key)])
+def latest_sync_results():
+    try:
+        results = get_latest_results()
+        if results is None:
+            raise HTTPException(status_code=404, detail="Belum ada hasil Railway ML yang tersimpan.")
+        return results
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Gagal membaca snapshot ML dari Supabase: {exc}") from None
