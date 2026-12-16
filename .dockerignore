@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.env
+*.bak
+visualizations/
+run_evaluation.py
+visualize_model.py
+frontend_api_integration.js
