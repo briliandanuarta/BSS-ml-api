@@ -62,15 +62,15 @@ algoritma baru/
 ## 4. Daftar Endpoint REST API
 
 ### A. `POST /api/v1/sync-predict` *(Bridge Utama untuk Next.js + Supabase)*
-Endpoint satu pintu untuk aplikasi Next.js. Body hanya memuat opsi model; Railway membaca `usage_transactions` bertipe `USAGE` yang belum di-reverse dan `inventory.ready_stock` langsung dari Supabase. PO hanya dipakai untuk evaluasi lead time dan tidak pernah menjadi demand. Railway menghitung semua produk secara global sebelum hasil dibatasi per pengguna saat ditampilkan.
+Endpoint satu pintu untuk aplikasi Next.js. Body hanya memuat opsi model; Railway membaca data langsung dari Supabase. Sumber demand adalah `USAGE` bila riwayatnya sudah minimal 18 bulan; bila belum, riwayat PO dari dataset master yang terakhir diimpor. Railway menghitung semua produk secara global sebelum hasil dibatasi per pengguna saat ditampilkan.
 * `supabase_forecasts`: Prediksi mingguan reconciled (`PRODUCT` & `PRODUCT_BRANCH`) siap upsert ke tabel `forecasts`.
 * `supabase_forecast_accuracy`: Skor evaluasi 4 model ML (`WAPE`, `RMSE`, `MAE`, `R²`, `MASE`, `Overfit Ratio`) siap simpan ke `forecast_accuracy`.
 * `supabase_reorder_points`: Hasil `safety_stock`, `reorder_point`, `recommended_order_quantity`, dan `status` (`STOCKOUT RISK`, `SEGERA ORDER`, `PERLU DIPANTAU`, `AMAN`, `OVERSTOCK`) siap simpan ke `reorder_points`.
-* `pareto_abc`: Kelas nasional cabang berdasarkan volume `USAGE` kumulatif 80/15/5 (`A`, `B`, `C`).
+* `pareto_abc`: Kelas nasional cabang berdasarkan volume demand kumulatif 80/15/5 (`A`, `B`, `C`), yang menentukan service level 95/90/85%. Wilayah hanya untuk pengelompokan.
 
 Hasil disimpan atomik melalui RPC `persist_ml_sync_run`; endpoint hanya mengembalikan sukses setelah transaksi penyimpanan selesai. Jika perhitungan atau penyimpanan gagal, snapshot sukses terakhir tidak berubah. Bulan yang sedang berjalan tidak masuk training secara default.
 
-Railway harus memiliki variabel `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, dan `ML_API_KEY`. `GET /api/v1/results` hanya mengembalikan snapshot sukses terakhir dan tidak menghitung ulang. Endpoint sinkronisasi tidak menggunakan dataset Excel lokal sebagai fallback produksi. Lead time dibaca dari produk, lalu dari tanggal penerimaan aktual PO bila produk belum memiliki nilai.
+Railway harus memiliki variabel `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, dan `ML_API_KEY`. `GET /api/v1/results` hanya mengembalikan snapshot sukses terakhir dan tidak menghitung ulang. Endpoint sinkronisasi tidak menggunakan dataset Excel lokal sebagai fallback produksi. Lead time dihitung dari rata-rata selisih tanggal PO dan tanggal kirim/terima setiap cabang; bila belum ada riwayat, dari produk, lalu nilai bawaan cabang. SS dan ROP dihitung oleh `inventory.py`, sama dengan `/api/v1/predict`.
 
 Terapkan `supabase/migrations/020_ml_sync_runs.sql` dan `021_operational_receipt_timestamps.sql` dari proyek web sebelum menjalankan sinkronisasi.
 

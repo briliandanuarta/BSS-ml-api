@@ -12,15 +12,12 @@ except ImportError:
 
 
 def service_level_to_z_score(service_level: float) -> float:
-    """
-    Mengonversi target Service Level (0.50 s/d 0.999) menjadi nilai Z-score distribusi normal standar.
-    Contoh: 0.95 -> 1.645 (1.65), 0.90 -> 1.282 (1.28), 0.85 -> 1.036 (1.04).
-    """
+    """Ubah target service level menjadi nilai Z (contoh: 0,95 -> 1,645)."""
     sl = min(max(float(service_level), 0.50), 0.999)
     if HAS_SCIPY:
         return round(float(norm.ppf(sl)), 3)
 
-    # Abramowitz & Stegun rational approximation fallback
+    # Pendekatan Abramowitz & Stegun jika scipy tidak tersedia
     common_map = {0.99: 2.326, 0.98: 2.054, 0.95: 1.645, 0.90: 1.282, 0.85: 1.036, 0.80: 0.842}
     for k, v in common_map.items():
         if abs(sl - k) < 1e-4:
@@ -32,6 +29,15 @@ def service_level_to_z_score(service_level: float) -> float:
     return round(z, 3)
 
 
+def classify_abc(cumulative_pct: float, previous_pct: float, thresh_a: float = 80.0, thresh_b: float = 95.0) -> str:
+    """Kelas Pareto satu cabang dari persentase kumulatif sesudah dan sebelum cabang tersebut."""
+    if cumulative_pct <= thresh_a or previous_pct < (thresh_a - 3.0):
+        return "A"
+    if cumulative_pct <= thresh_b or previous_pct < (thresh_b - 2.0):
+        return "B"
+    return "C"
+
+
 def compute_pareto_and_inventory_plan(
     branch_stats: Dict[str, Dict[str, Any]],
     branch_predictions: Dict[str, int],
@@ -40,11 +46,9 @@ def compute_pareto_and_inventory_plan(
     national_monthly_df: pd.DataFrame,
     abc_thresholds: Dict[str, float] | None = None,
     service_levels: Dict[str, float] | None = None,
+    pareto_classes: Dict[str, str] | None = None,
 ) -> Dict[str, Any]:
-    """
-    Menghubungkan Analisis Pareto (ABC) dengan Hasil Forecasting ML untuk menghitung
-    Safety Stock (SS) dan Reorder Point (ROP) pada 22 Cabang RS Siloam serta Gudang Pusat PT Deparo.
-    """
+    """Klasifikasi Pareto ABC cabang, lalu hitung safety stock dan ROP per cabang dan gudang pusat."""
     if abc_thresholds is None:
         abc_thresholds = {"A": 80.0, "B": 95.0}
     if service_levels is None:
@@ -53,7 +57,7 @@ def compute_pareto_and_inventory_plan(
     thresh_a = float(abc_thresholds.get("A", 80.0))
     thresh_b = float(abc_thresholds.get("B", 95.0))
 
-    # 1. Urutkan 22 cabang dari volume historis terbesar ke terkecil untuk Kurva Pareto (80/15/5)
+    # Urutkan cabang dari volume historis terbesar
     sorted_branches = sorted(
         branch_stats.values(),
         key=lambda x: (x["historical_total_qty"], x["historical_po_count"]),
@@ -79,13 +83,7 @@ def compute_pareto_and_inventory_plan(
         prev_cum = cumulative_pct
         cumulative_pct += share_pct
 
-        # Tentukan Kelas Pareto A / B / C
-        if cumulative_pct <= thresh_a or prev_cum < (thresh_a - 3.0):
-            p_class = "A"
-        elif cumulative_pct <= thresh_b or prev_cum < (thresh_b - 2.0):
-            p_class = "B"
-        else:
-            p_class = "C"
+        p_class = (pareto_classes or {}).get(b_name) or classify_abc(cumulative_pct, prev_cum, thresh_a, thresh_b)
 
         sl_val = float(service_levels.get(p_class, 0.90))
         z_val = service_level_to_z_score(sl_val)
@@ -96,10 +94,9 @@ def compute_pareto_and_inventory_plan(
         lt_months = max(avg_lt_days, 1.0) / 30.0
         std_m_demand = float(b_info["monthly_std_demand"])
 
-        # Rumus Safety Stock & Reorder Point (ROP)
-        # SS_i = ceil(Z_i * sigma_{D,i} * sqrt(L_{months, i}))
+        # SS = Z * std permintaan bulanan * sqrt(lead time dalam bulan)
         ss_qty = int(math.ceil(z_val * std_m_demand * math.sqrt(lt_months)))
-        # Demand selama Lead Time (DL_i) = ceil(Prediksi_Bulanan_i * L_{months, i})
+        # ROP = kebutuhan selama lead time + SS
         dl_qty = int(math.ceil(pred_m_qty * lt_months))
         rop_qty = dl_qty + ss_qty
         max_stock_qty = pred_m_qty + ss_qty
@@ -138,7 +135,7 @@ def compute_pareto_and_inventory_plan(
             "recommended_max_stock_qty": max_stock_qty,
         })
 
-    # 2. Hitung Safety Stock & Reorder Point Level Nasional (Gudang Pusat PT Deparo)
+    # Safety stock dan ROP gudang pusat
     nat_std = float(national_monthly_df["total_qty"].std(ddof=0))
     weighted_lt_days = sum(
         item["avg_lead_time_days"] * (item["disaggregation_weight_pct"] / 100.0)

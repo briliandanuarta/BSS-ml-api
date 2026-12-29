@@ -28,6 +28,22 @@ class SupabaseSourceTests(unittest.TestCase):
         self.assertEqual(len(result), 1001)
         self.assertEqual(seen_ranges, ["0-999", "1000-1999"])
 
+    def test_read_is_retried_after_a_dropped_connection(self):
+        class Response:
+            def __enter__(self):
+                return self
+            def __exit__(self, *_args):
+                return None
+            def read(self):
+                return b'[{"id": "a"}]'
+
+        config = patch("app.supabase_source._config", return_value=("https://example.invalid", "test"))
+        with config, patch("app.supabase_source.time.sleep"), patch("app.supabase_source.urlopen", side_effect=[ConnectionResetError(), Response()]):
+            self.assertEqual(_all("purchase_orders", "id"), [{"id": "a"}])
+        with config, patch("app.supabase_source.time.sleep"), patch("app.supabase_source.urlopen", side_effect=[ConnectionResetError()] * 3):
+            with self.assertRaisesRegex(RuntimeError, "purchase_orders"):
+                _all("purchase_orders", "id")
+
     def test_uses_only_unreversed_usage_and_ready_stock(self):
         usage = [
             {"id": "u1", "product_id": "p1", "branch_id": "b1", "transaction_date": "2026-11-02", "quantity": 4, "transaction_type": "USAGE", "reversed_at": None},

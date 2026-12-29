@@ -12,7 +12,7 @@ from app.data_processor import (
 from app.inventory import compute_pareto_and_inventory_plan
 from app.model import TopDownForecastingEngine
 
-# Set agar tampilan tabel Pandas di Terminal rapi dan tidak terpotong (seperti di Google Colab)
+# Tampilkan tabel pandas tanpa terpotong
 pd.set_option("display.max_columns", None)
 pd.set_option("display.max_rows", None)
 pd.set_option("display.width", 1200)
@@ -37,12 +37,12 @@ def run_colab_style_visualization(sku_filter: str = "ALL", show_plot: bool = Tru
     print(f" Dataset : {DEFAULT_DATASET_PATH}")
     print("=" * 122)
 
-    # 1. Load & Preprocess Data
+    # Data
     raw_df = load_raw_excel(DEFAULT_DATASET_PATH)
     clean_df = clean_po_dataframe(raw_df, sku_filter=sku_filter)
     matrices = build_hierarchical_matrices(clean_df, force_include_last_month=True)
 
-    # 2. Train & Evaluate 4 ML Models
+    # Training dan evaluasi 4 model
     engine = TopDownForecastingEngine()
     train_res = engine.train_and_evaluate(
         national_monthly_df=matrices["national_monthly_df"],
@@ -51,7 +51,7 @@ def run_colab_style_visualization(sku_filter: str = "ALL", show_plot: bool = Tru
         weight_window_months=6,
     )
 
-    # 3. Predict Next 3 Months & Compute Pareto ABC + Safety Stock + ROP
+    # Prediksi 3 bulan, Pareto, SS, dan ROP
     pred_res = engine.predict_future(
         horizon=3,
         model_type="hybrid_xgboost",
@@ -66,9 +66,7 @@ def run_colab_style_visualization(sku_filter: str = "ALL", show_plot: bool = Tru
         national_monthly_df=matrices["national_monthly_df"],
     )
 
-    # =========================================================================
-    # TABEL 1: RINGKASAN DATASET & PEMBAGIAN SKU
-    # =========================================================================
+    # Tabel 1: ringkasan dataset per SKU
     print("\n[1] RINGKASAN DATASET & DISTRIBUSI SKU")
     print("-" * 122)
     sku_summary_df = (
@@ -85,9 +83,7 @@ def run_colab_style_visualization(sku_filter: str = "ALL", show_plot: bool = Tru
     sku_summary_df["Rata2_Qty_Per_PO"] = sku_summary_df["Rata2_Qty_Per_PO"].round(2)
     print(sku_summary_df.to_string(index=False))
 
-    # =========================================================================
-    # TABEL 2: AUDIT OVERFITTING (TRAIN vs TEST vs WALK-FORWARD CV & MASE)
-    # =========================================================================
+    # Tabel 2: pemeriksaan overfitting
     print("\n[2] TABEL AUDIT OVERFITTING & GENERALISASI 4 MODEL ML (TRAIN vs TEST vs WALK-FORWARD 8 BULAN & MASE)")
     print("-" * 122)
     in_s = train_res["in_sample_metrics"]
@@ -125,9 +121,7 @@ def run_colab_style_visualization(sku_filter: str = "ALL", show_plot: bool = Tru
     eval_df = pd.DataFrame(eval_rows)
     print(eval_df.to_string(index=False))
 
-    # =========================================================================
-    # TABEL 3: FEATURE IMPORTANCE (KONTRIBUSI VARIABEL PREDIKTOR ML)
-    # =========================================================================
+    # Tabel 3: feature importance
     print("\n[3] TABEL FEATURE IMPORTANCE (PENGARUH FITUR TIME-SERIES TERHADAP PREDIKSI MODEL ML)")
     print("-" * 122)
     fi_rows = []
@@ -144,9 +138,7 @@ def run_colab_style_visualization(sku_filter: str = "ALL", show_plot: bool = Tru
     fi_df = pd.DataFrame(fi_rows)
     print(fi_df.to_string(index=False))
 
-    # =========================================================================
-    # TABEL 4: DIAGNOSTIK RESIDUAL ERROR PADA BULAN TEST SET (OUT-OF-SAMPLE)
-    # =========================================================================
+    # Tabel 4: residual pada bulan uji
     print("\n[4] TABEL DIAGNOSTIK OUT-OF-SAMPLE TEST SET (MEI - AGU 2026: MODEL BELUM PERNAH MELIHAT DATA INI SAAT TRAINING)")
     print("-" * 122)
     prim_eval = train_res["primary_model_evaluation"]
@@ -171,9 +163,7 @@ def run_colab_style_visualization(sku_filter: str = "ALL", show_plot: bool = Tru
     test_df = pd.DataFrame(test_rows)
     print(test_df.to_string(index=False))
 
-    # =========================================================================
-    # TABEL 5: PROYEKSI PREDIKSI 3 BULAN KE DEPAN & STOK GUDANG PUSAT PT DEPARO
-    # =========================================================================
+    # Tabel 5: prediksi 3 bulan dan stok gudang pusat
     print("\n[5] PROYEKSI PREDIKSI NASIONAL 3 BULAN KE DEPAN (SEP - NOV 2026) & RENCANA GUDANG PUSAT")
     print("-" * 122)
     nat_plan = inv_plan["national_inventory_plan"]
@@ -190,9 +180,7 @@ def run_colab_style_visualization(sku_filter: str = "ALL", show_plot: bool = Tru
     fut_df = pd.DataFrame(fut_rows)
     print(fut_df.to_string(index=False))
 
-    # =========================================================================
-    # TABEL 6: TABEL LENGKAP 22 CABANG RS SILOAM (PARETO ABC + FORECAST + SS + ROP)
-    # =========================================================================
+    # Tabel 6: Pareto, forecast, SS, dan ROP per cabang
     print(f"\n[6] TABEL PARETO (ABC), PREDIKSI ML ({step1['target_month']}), SAFETY STOCK (SS), & REORDER POINT (ROP) 22 CABANG")
     print("-" * 122)
     branch_rows = []
@@ -218,9 +206,7 @@ def run_colab_style_visualization(sku_filter: str = "ALL", show_plot: bool = Tru
     print(branch_df.to_string(index=False))
     print("=" * 122)
 
-    # =========================================================================
-    # VISUALISASI 6-PANEL MATPLOTLIB (SEPERTI DI GOOGLE COLAB / JUPYTER)
-    # =========================================================================
+    # Grafik 6 panel
     hist = train_res["national_history"]
     fut = pred_res["forecasts"]
     models_comp = train_res["model_comparison"]
@@ -234,13 +220,13 @@ def run_colab_style_visualization(sku_filter: str = "ALL", show_plot: bool = Tru
         fontweight="bold",
     )
 
-    # --- Panel (0, 0): Tren Historis vs Train Fit, Out-of-Sample Test, & Forecast ---
+    # Panel 1: histori, fitted value, data uji, dan forecast
     ax1 = axes[0, 0]
     m_hist = [h["year_month"] for h in hist]
     q_act = [h["actual_qty"] for h in hist]
     q_fit_train = [h["fitted_qty"] if h["split_role"].startswith("TRAIN") else np.nan for h in hist]
     q_fit_test = [h["fitted_qty"] if h["split_role"].startswith("TEST") else np.nan for h in hist]
-    # Connect last train point to first test point visually
+    # Sambungkan garis data latih dan data uji
     test_start_i = len(m_hist) - 4
     if test_start_i > 0:
         q_fit_test[test_start_i - 1] = q_fit_train[test_start_i - 1]
@@ -265,7 +251,7 @@ def run_colab_style_visualization(sku_filter: str = "ALL", show_plot: bool = Tru
     ax1.grid(True, linestyle=":", alpha=0.5)
     ax1.legend(fontsize=7.2, loc="upper left")
 
-    # --- Panel (0, 1): Audit Overfitting (Train WAPE vs Test WAPE vs Walk-Forward 8m WAPE) ---
+    # Panel 2: WAPE latih, uji, dan walk-forward
     ax2 = axes[0, 1]
     m_names = [m["model_name"].split(" (")[0] for m in models_comp]
     tr_wapes = [m["train_metrics"]["wape_pct"] for m in models_comp]
@@ -299,7 +285,7 @@ def run_colab_style_visualization(sku_filter: str = "ALL", show_plot: bool = Tru
     ax2.grid(axis="y", linestyle=":", alpha=0.5)
     ax2.legend(fontsize=7.5, loc="upper left")
 
-    # --- Panel (0, 2): Scatter Plot Actual vs Predicted (Train vs Out-of-Sample Test) ---
+    # Panel 3: aktual vs prediksi
     ax3 = axes[0, 2]
     train_pairs = [(h["actual_qty"], h["fitted_qty"]) for h in hist if h["split_role"].startswith("TRAIN")]
     test_pairs = [(h["actual_qty"], h["fitted_qty"]) for h in hist if h["split_role"].startswith("TEST")]
@@ -328,7 +314,7 @@ def run_colab_style_visualization(sku_filter: str = "ALL", show_plot: bool = Tru
     ax3.grid(True, linestyle=":", alpha=0.5)
     ax3.legend(fontsize=7.8, loc="upper left")
 
-    # --- Panel (1, 0): Feature Importance Plot (Hybrid XGBoost vs Pure XGBoost) ---
+    # Panel 4: feature importance
     ax4 = axes[1, 0]
     fi_rev = list(reversed(fi_list))
     f_labels = [x["feature"] for x in fi_rev]
@@ -349,7 +335,7 @@ def run_colab_style_visualization(sku_filter: str = "ALL", show_plot: bool = Tru
     ax4.grid(axis="x", linestyle=":", alpha=0.5)
     ax4.legend(fontsize=7.8, loc="lower right")
 
-    # --- Panel (1, 1): Residual Error Analysis Plot (e_t = Actual - Predicted) ---
+    # Panel 5: residual
     ax5 = axes[1, 1]
     res_items = [h for h in hist if h["residual_error"] is not None]
     res_months = [h["year_month"] for h in res_items]
@@ -372,7 +358,7 @@ def run_colab_style_visualization(sku_filter: str = "ALL", show_plot: bool = Tru
     ax5.grid(True, linestyle=":", alpha=0.5)
     ax5.legend(fontsize=7.5, loc="upper left")
 
-    # --- Panel (1, 2): Kurva Pareto (ABC) & Reorder Point (ROP) 22 Cabang RS ---
+    # Panel 6: kurva Pareto dan ROP per cabang
     ax6 = axes[1, 2]
     b_lbls = [f"{b['branch_name']} ({b['pareto_class']})" for b in branches_alloc]
     p_vals = [b["predicted_monthly_qty"] for b in branches_alloc]

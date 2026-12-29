@@ -25,7 +25,7 @@ FEATURE_COLS = [
     "rolling_std_3",
 ]
 
-# Non-stationary trend/level features handled by Ridge Trend Estimator
+# Fitur untuk Ridge (tren dan level)
 TREND_COLS = [
     "month_index",
     "month_sin",
@@ -37,7 +37,7 @@ TREND_COLS = [
     "rolling_std_3",
 ]
 
-# Stationary & bounded features handled by XGBoost Residual Estimator (prevents tree boundary memorization on month_index)
+# Fitur stasioner untuk XGBoost residual (tanpa month_index)
 STATIONARY_RESIDUAL_COLS = [
     "month_sin",
     "month_cos",
@@ -52,14 +52,7 @@ def compute_metrics(
     forecast: np.ndarray,
     naive_benchmark_mae: Optional[float] = None
 ) -> Dict[str, float]:
-    """
-    Menghitung metrik evaluasi regresi deret waktu sesuai literatur (Hyndman & Athanasopoulos FPP3; Hyndman & Koehler 2006):
-    - WAPE (%) : Weighted Absolute Percentage Error
-    - RMSE     : Root Mean Square Error
-    - MAE      : Mean Absolute Error
-    - R²       : Coefficient of Determination (R-Squared)
-    - MASE     : Mean Absolute Scaled Error terhadap Naive Forecast (< 1.0 berarti lebih baik dari Naive)
-    """
+    """Hitung WAPE, RMSE, MAE, R2, dan MASE. MASE < 1 berarti lebih baik dari naive forecast."""
     act = np.asarray(actual, dtype=float)
     pred = np.asarray(forecast, dtype=float)
     abs_err = np.abs(act - pred)
@@ -88,11 +81,7 @@ def compute_metrics(
 
 
 def compute_residual_diagnostics(residuals: np.ndarray) -> Dict[str, Any]:
-    """
-    Uji Diagnostik Residual menurut Hyndman & Athanasopoulos (FPP3, Bab 5.4):
-    1. Mean Bias Error (MBE) harus mendekati 0 (tidak bias over/under-forecast).
-    2. Autokorelasi Lag-1 (ACF_1) harus berada di dalam batas White Noise (+/- 1.96 / sqrt(T)).
-    """
+    """Cek bias (rata-rata residual) dan autokorelasi lag-1 residual terhadap batas white noise."""
     res = np.asarray(residuals, dtype=float)
     n = len(res)
     mbe = float(np.mean(res)) if n > 0 else 0.0
@@ -113,11 +102,7 @@ def compute_residual_diagnostics(residuals: np.ndarray) -> Dict[str, Any]:
 
 
 def create_national_features(national_df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Membuat fitur time-series pada National Total Demand:
-    - Fitur Non-Stasioner (Level & Tren): month_index, lag_1, lag_2, lag_3, rolling_mean_3, rolling_std_3
-    - Fitur Stasioner & Siklikal (untuk Tree Residual): month_sin, month_cos, rel_momentum_1, rel_momentum_2, cv_volatility_3
-    """
+    """Buat fitur lag, rolling, musiman (sin/cos), dan fitur relatif dari deret nasional bulanan."""
     df = national_df.copy().reset_index(drop=True)
     df["month_index"] = np.arange(1, len(df) + 1, dtype=float)
     months_num = pd.to_datetime(df["year_month"] + "-01").dt.month.astype(float)
@@ -171,11 +156,8 @@ def _build_xgb_instance(
 
 class HybridDetrendedXGBModel:
     """
-    Model Utama: Hybrid Detrended Machine Learning (Ridge Trend + Stationary XGBoost Residual).
-    - Tahap 1 (Ridge Trend): Mengekstrapolasi tren pertumbuhan makro & level rata-rata bergerak (TREND_COLS).
-    - Tahap 2 (XGBoost Residual): Hanya menggunakan fitur stasioner & siklikal (STATIONARY_RESIDUAL_COLS)
-      dengan regularisasi ketat (max_depth=2, min_leaf=4, shrinkage=0.45) sehingga pohon tidak menghafal
-      batas kanan month_index dan bebas dari overfitting.
+    Ridge memodelkan tren, XGBoost memodelkan residual Ridge dengan fitur stasioner.
+    Prediksi akhir = tren + 0,25 * residual.
     """
 
     def __init__(self):
@@ -200,7 +182,7 @@ class HybridDetrendedXGBModel:
 
 
 class RidgeMLWrapper:
-    """Model Pembanding Linier ML: Ridge Regression dengan StandardScaler."""
+    """Pembanding: Ridge Regression."""
 
     def __init__(self):
         self.scaler = StandardScaler()
@@ -217,7 +199,7 @@ class RidgeMLWrapper:
 
 
 class PureTreeWrapper:
-    """Wrapper untuk Pure XGBoost dan Random Forest Regressor pada fitur standar."""
+    """Pembanding: XGBoost atau Random Forest tanpa detrending."""
 
     def __init__(self, estimator):
         self.estimator = estimator
@@ -231,12 +213,7 @@ class PureTreeWrapper:
 
 
 def classify_overfit_status(train_wape: float, test_wape: float, rmse_ratio: float, test_r2: float) -> str:
-    """
-    Menentukan status generalisasi model berdasarkan rasio Test_RMSE / Train_RMSE dan selisih WAPE:
-    - GOOD FIT      : Rasio RMSE <= 1.35x dan Gap WAPE <= 4.0%
-    - MILD OVERFIT  : Rasio RMSE 1.35x - 1.80x
-    - OVERFIT       : Rasio RMSE > 1.80x atau Test R² < 0 (kegagalan ekstrapolasi tree murni)
-    """
+    """Label overfitting dari rasio RMSE uji/latih dan selisih WAPE uji - latih."""
     gap = test_wape - train_wape
     if rmse_ratio > 1.80 or (gap > 4.5 and test_r2 < 0):
         return "OVERFIT (Tree Extrapolation Limit)"
@@ -263,9 +240,7 @@ def compute_rolling_branch_weights(
 
 
 class TopDownForecastingEngine:
-    """
-    Engine Utama Top-Down Hierarchical Forecasting dengan Audit Overfitting & Walk-Forward Validation.
-    """
+    """Peramalan top-down: model dilatih di level nasional, lalu hasilnya dipecah ke cabang."""
 
     def __init__(self):
         self.is_trained: bool = False
@@ -311,7 +286,7 @@ class TopDownForecastingEngine:
         y_train = train_part["total_qty"].values.astype(float)
         y_test = test_part["total_qty"].values.astype(float)
 
-        # Naive benchmark MAE on training set (for MASE scaling according to Hyndman & Koehler 2006)
+        # MAE metode naive (nilai bulan lalu) sebagai pembagi MASE
         naive_train_mae = float(np.mean(np.abs(y_train - train_part["lag_1"].values)))
         naive_test_mae = float(np.mean(np.abs(y_test - test_part["lag_1"].values)))
 
@@ -319,11 +294,11 @@ class TopDownForecastingEngine:
         self.model_evaluations = {}
         best_wape = float("inf")
 
-        # Keep true out-of-sample predictions of primary model for zero-leakage visualization!
+        # Simpan prediksi model hybrid untuk grafik histori
         primary_train_preds_map: Dict[str, float] = {}
         primary_test_preds_map: Dict[str, float] = {}
 
-        # Walk-Forward Cross-Validation window (last 8 months expanding window)
+        # Walk-forward pada 8 bulan terakhir
         wf_window = min(8, len(valid_feat_df) - 12)
         wf_start_idx = len(valid_feat_df) - wf_window
 
@@ -339,7 +314,7 @@ class TopDownForecastingEngine:
                 primary_train_preds_map = dict(zip(train_part["year_month"], np.round(train_preds, 1)))
                 primary_test_preds_map = dict(zip(test_part["year_month"], np.round(nat_preds, 1)))
 
-            # Walk-Forward (Expanding Window) 1-Step-Ahead Validation over last wf_window months
+            # Latih ulang tiap bulan, lalu prediksi 1 bulan berikutnya
             wf_preds_list = []
             wf_acts_list = []
             wf_naive_list = []
@@ -359,7 +334,7 @@ class TopDownForecastingEngine:
                 naive_benchmark_mae=wf_naive_mae
             )
 
-            # Evaluate Branch-Level WAPE & RMSE after disaggregating each test month
+            # Evaluasi level cabang setelah disagregasi
             all_branch_actuals = []
             all_branch_preds = []
             test_month_details = []
@@ -428,7 +403,7 @@ class TopDownForecastingEngine:
                 best_wape = nat_metrics["wape_pct"]
                 self.best_model_key = m_key
 
-        # Combine strict out-of-sample test predictions + training predictions for honest evaluation metrics
+        # Metrik gabungan data latih dan data uji
         strict_eval_preds = np.concatenate([
             np.array([primary_train_preds_map[ym] for ym in train_part["year_month"]], dtype=float),
             np.array([primary_test_preds_map[ym] for ym in test_part["year_month"]], dtype=float),
@@ -437,7 +412,7 @@ class TopDownForecastingEngine:
         strict_full_metrics = compute_metrics(y_full, strict_eval_preds, naive_benchmark_mae=naive_train_mae)
         residual_diag = compute_residual_diagnostics(y_full - strict_eval_preds)
 
-        # Now refit all 4 models on 100% of completed months ONLY for future horizon forecasting (t+1..t+h)
+        # Latih ulang dengan seluruh data untuk prediksi ke depan
         full_models = self._create_model_candidates()
         self.trained_models = {}
         for m_key, (_, model_obj) in full_models.items():
@@ -451,7 +426,7 @@ class TopDownForecastingEngine:
         )
         self.is_trained = True
 
-        # Extract Feature Importances (%) across tree & hybrid models
+        # Feature importance
         primary_model: HybridDetrendedXGBModel = self.trained_models["hybrid_xgboost"]
         xgb_imp = getattr(self.trained_models["pure_xgboost"].estimator, "feature_importances_", np.ones(len(FEATURE_COLS)))
         rf_imp = getattr(self.trained_models["random_forest"].estimator, "feature_importances_", np.ones(len(FEATURE_COLS)))
@@ -461,7 +436,7 @@ class TopDownForecastingEngine:
         trend_coef_map = dict(zip(TREND_COLS, trend_coefs / max(float(np.sum(trend_coefs)), 1e-9)))
         res_imp_map = dict(zip(STATIONARY_RESIDUAL_COLS, hyb_res_imp / max(float(np.sum(hyb_res_imp)), 1e-9)))
 
-        # Map hybrid importance across the canonical 8 time-series concepts
+        # Bobot hybrid: 65% dari koefisien Ridge, 35% dari importance XGBoost
         hyb_concept_map = {
             "month_index": 0.65 * trend_coef_map.get("month_index", 0.0),
             "rolling_mean_3": 0.65 * trend_coef_map.get("rolling_mean_3", 0.0),
@@ -486,7 +461,7 @@ class TopDownForecastingEngine:
             })
         feature_importances.sort(key=lambda x: x["hybrid_xgboost_pct"], reverse=True)
 
-        # Build zero-leakage history (Train points use train-fit, Test points use true out-of-sample test predictions!)
+        # Bulan latih memakai fitted value, bulan uji memakai prediksi out-of-sample
         history_with_fit = []
         for _, r in self.national_df.iterrows():
             ym = str(r["year_month"])

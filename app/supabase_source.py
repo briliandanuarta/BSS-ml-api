@@ -2,11 +2,17 @@
 import json
 import math
 import os
+import time
 from typing import Any, Dict, List, Tuple
+from http.client import IncompleteRead
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from datetime import date
+
+
+READ_ATTEMPTS = 3  # pembacaan aman diulang bila koneksi terputus sesaat
+READ_TIMEOUT_SECONDS = 40
 
 
 def _config() -> Tuple[str, str]:
@@ -52,6 +58,21 @@ def _request(path: str, *, query: Dict[str, str] | None = None, method: str = "G
         raise RuntimeError(f"Supabase REST {path} tidak dapat dihubungi: {exc.reason if isinstance(exc, URLError) else 'timeout'}") from None
 
 
+def _read_page(request: Request, table: str) -> Any:
+    for attempt in range(1, READ_ATTEMPTS + 1):
+        try:
+            with urlopen(request, timeout=READ_TIMEOUT_SECONDS) as response:
+                return json.loads(response.read() or b"[]")
+        except HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:600]
+            raise RuntimeError(f"Supabase REST {table} gagal (HTTP {exc.code}): {detail}") from None
+        except (URLError, ConnectionError, TimeoutError, IncompleteRead) as exc:
+            if attempt == READ_ATTEMPTS:
+                reason = exc.reason if isinstance(exc, URLError) else type(exc).__name__
+                raise RuntimeError(f"Supabase REST {table} tidak dapat dihubungi: {reason}") from None
+            time.sleep(attempt)
+
+
 def _all(table: str, select: str, filters: Dict[str, str] | None = None) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
     for start in range(0, 10_000_000, 1000):
@@ -61,14 +82,7 @@ def _all(table: str, select: str, filters: Dict[str, str] | None = None) -> List
             f"{url}/rest/v1/{table}?{urlencode(query)}",
             headers={"apikey": key, "Authorization": f"Bearer {key}", "Accept": "application/json", "Range-Unit": "items", "Range": f"{start}-{start + 999}"},
         )
-        try:
-            with urlopen(request, timeout=120) as response:
-                page = json.loads(response.read() or b"[]")
-        except HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:600]
-            raise RuntimeError(f"Supabase REST {table} gagal (HTTP {exc.code}): {detail}") from None
-        except (URLError, TimeoutError) as exc:
-            raise RuntimeError(f"Supabase REST {table} tidak dapat dihubungi: {exc.reason if isinstance(exc, URLError) else 'timeout'}") from None
+        page = _read_page(request, table)
         if not isinstance(page, list):
             raise RuntimeError(f"Supabase REST {table} mengembalikan format yang tidak valid.")
         rows.extend(page)
@@ -136,8 +150,8 @@ def load_operational_source() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]
             quantity = int(row.get("quantity"))
         except (TypeError, ValueError):
             continue
-        transaction_date = row.get("transaction_date")
-        if not branch or not product or not branch.get("branch_name") or not transaction_date or quantity <= 0 or row.get("reversed_at") is not None:
+        tx_date = row.get("transaction_date")
+        if not branch or not product or not branch.get("branch_name") or not tx_date or quantity <= 0 or row.get("reversed_at") is not None:
             continue
         sku = str(product.get("sku") or product.get("source_description") or "").strip()
         if not sku:
@@ -146,7 +160,7 @@ def load_operational_source() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]
         model_sku = "HP 110A" if "110A" in identity_text else "HP 107A" if "107A" in identity_text or "W1107A" in identity_text else None
         records.append({
             "usage_id": row["id"], "product_id": str(product["id"]), "branch_id": str(branch["id"]),
-            "branch_name": str(branch["branch_name"]), "date": str(transaction_date)[:10], "quantity": quantity,
+            "branch_name": str(branch["branch_name"]), "date": str(tx_date)[:10], "quantity": quantity,
             "sku": sku, "model_sku": model_sku, "lead_time_days": lead_time_for(product, str(branch["id"])),
             "product": {"id": str(product["id"]), "brand": product.get("brand"), "model": product.get("model"), "color": product.get("color"), "sku": sku},
         })

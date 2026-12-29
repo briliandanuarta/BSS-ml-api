@@ -7,7 +7,7 @@ import numpy as np
 import openpyxl
 import pandas as pd
 
-# Default dataset path (prioritize env DATASET_PATH -> local algoritma baru/dataset -> workspace dataset)
+# Urutan sumber dataset: env DATASET_PATH, folder dataset lokal, lalu folder dataset di root.
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROJECT_ROOT = os.path.dirname(BASE_DIR)
 _LOCAL_DATASET = os.path.join(BASE_DIR, "dataset", "DEPARO_MASTER_DATA.xlsx")
@@ -17,7 +17,7 @@ DEFAULT_DATASET_PATH = os.getenv("DATASET_PATH") or (_LOCAL_DATASET if os.path.e
 EXCLUDED_UNITS = {"", "X", "HEAD OFFICE", "KANTOR", "#N/A", "NAN", "NONE"}
 EXCLUDED_STATES = {"NO", "REVISI PO", "CANCEL", "CANCELLED"}
 
-# Authentic branch metadata mapping (PO prefix & Legal PT Customer Name)
+# Metadata cabang: prefix nomor PO, nama PT pelanggan, dan lead time default (hari).
 BRANCH_METADATA: Dict[str, Dict[str, Any]] = {
     "AGORA":               {"id": 1,  "prefix": "PO-8301", "pt": "PT AGORA GENERAL HOSPITAL",             "default_lt": 5.0},
     "AMBON":               {"id": 2,  "prefix": "PO-4005", "pt": "PT AMBON BANGUN NUSA",                  "default_lt": 14.0},
@@ -52,10 +52,7 @@ ID_MONTH_MAP = {
 
 
 def parse_flexible_date(val: Any, no_po: str = "") -> Optional[pd.Timestamp]:
-    """
-    Mengonversi berbagai format tanggal (Excel Serial Date, Typo 37521, Teks Bahasa Indonesia '01-Des-25' / '12Des-25',
-    atau ISO string 'YYYY-MM-DD') menjadi pd.Timestamp.
-    """
+    """Ubah berbagai format tanggal (serial Excel, teks '01-Des-25', ISO) menjadi Timestamp."""
     if val is None or (isinstance(val, float) and np.isnan(val)):
         return None
     if isinstance(val, (datetime, pd.Timestamp)):
@@ -67,7 +64,7 @@ def parse_flexible_date(val: Any, no_po: str = "") -> Optional[pd.Timestamp]:
     if not s or s.upper() in {"#N/A", "DOUBLE", "NAN", "NONE", "NAT"}:
         return None
 
-    # Check if numeric Excel serial date
+    # Serial date Excel
     try:
         num = float(s)
         if int(round(num)) == 37521:
@@ -79,7 +76,7 @@ def parse_flexible_date(val: Any, no_po: str = "") -> Optional[pd.Timestamp]:
     except ValueError:
         pass
 
-    # Check Indonesian date pattern e.g. '01-Des-25' or '12Des-25'
+    # Format teks, contoh 01-Des-25
     m = re.match(r"^(\d{1,2})[-\s/]?([A-Za-z]{3})[-\s/]?(\d{2,4})$", s)
     if m:
         day_str, mon_str, yr_str = m.group(1), m.group(2).lower(), m.group(3)
@@ -89,7 +86,6 @@ def parse_flexible_date(val: Any, no_po: str = "") -> Optional[pd.Timestamp]:
                 yr += 2000
             return pd.Timestamp(f"{yr:04d}-{ID_MONTH_MAP[mon_str]}-{int(day_str):02d}")
 
-    # Fallback standard pandas parser
     try:
         dt = pd.to_datetime(s, dayfirst=False, errors="coerce")
         if pd.notna(dt):
@@ -100,10 +96,7 @@ def parse_flexible_date(val: Any, no_po: str = "") -> Optional[pd.Timestamp]:
 
 
 def load_raw_excel(excel_path: str = DEFAULT_DATASET_PATH) -> pd.DataFrame:
-    """
-    Membaca sheet 'MASTER DATA PO SILOAM' secara otomatis, mendeteksi posisi baris header
-    (baik di Baris 1 seperti DEPARO_MASTER_DATA.xlsx maupun di Baris 5 seperti file lama).
-    """
+    """Baca sheet MASTER DATA PO SILOAM dan cari baris header secara otomatis."""
     if not os.path.exists(excel_path):
         raise FileNotFoundError(f"Dataset file tidak ditemukan di: {excel_path}")
 
@@ -117,7 +110,6 @@ def load_raw_excel(excel_path: str = DEFAULT_DATASET_PATH) -> pd.DataFrame:
     if not rows:
         raise ValueError("Sheet Excel kosong.")
 
-    # Auto-detect header row containing 'PO DATE' or 'UNIT'
     header_idx = 0
     for idx, row in enumerate(rows[:10]):
         row_strs = [str(c).strip().upper().replace("\n", " ") if c is not None else "" for c in row]
@@ -139,16 +131,12 @@ def clean_po_dataframe(
     sku_filter: str = "ALL"
 ) -> pd.DataFrame:
     """
-    Membersihkan DataFrame PO sesuai aturan PRD Section 3:
-    1. Standarisasi kolom
-    2. Filter UNIT (buang 'X', 'HEAD OFFICE', 'KANTOR') & STATE (buang 'No', 'REVISI PO')
-    3. Normalisasi PO DATE & DELIVERY DATE
-    4. Filter SKU ('ALL', 'HP 107A', 'HP 110A')
-    5. Hitung Lead Time aktual (hari)
+    Bersihkan data PO: samakan nama kolom, buang unit/status tidak valid,
+    parse tanggal, filter SKU, dan hitung lead time.
     """
     df = raw_df.copy()
 
-    # Map alternative column names if passed via JSON
+    # Nama kolom dari JSON bisa berbeda dengan Excel
     col_map = {}
     for c in df.columns:
         cu = str(c).strip().upper()
@@ -181,7 +169,6 @@ def clean_po_dataframe(
     if "KETERANGAN" not in df.columns:
         df["KETERANGAN"] = "HP 107A Black Original Laser Toner (W1107A)"
 
-    # Clean UNIT & STATE
     df["UNIT"] = df["UNIT"].astype(str).str.strip().str.upper()
     df["UNIT"] = df["UNIT"].replace({"CLINIC SOE": "SOE"})
     df["STATE"] = df["STATE"].fillna("Invoice").astype(str).str.strip()
@@ -189,12 +176,10 @@ def clean_po_dataframe(
     df = df[~df["UNIT"].isin(EXCLUDED_UNITS)].copy()
     df = df[~df["STATE"].str.upper().isin(EXCLUDED_STATES)].copy()
 
-    # Clean numeric QTY
     df["QTY"] = pd.to_numeric(df["QTY"], errors="coerce")
     df = df[df["QTY"].notna() & (df["QTY"] > 0)].copy()
     df["QTY"] = df["QTY"].astype(int)
 
-    # Parse dates
     df["PO_DATE_DT"] = [
         parse_flexible_date(d, p) for d, p in zip(df["PO_DATE"], df["NO_PO"])
     ]
@@ -204,7 +189,6 @@ def clean_po_dataframe(
         parse_flexible_date(d, p) for d, p in zip(df["DELIVERY_DATE"], df["NO_PO"])
     ]
 
-    # Classify SKU ('HP 107A' vs 'HP 110A')
     df["KETERANGAN"] = df["KETERANGAN"].fillna("HP 107A Black Original Laser Toner (W1107A)").astype(str).str.strip()
     df["SKU_CODE"] = np.where(df["KETERANGAN"].str.upper().str.contains("110A"), "HP 110A", "HP 107A")
 
@@ -214,7 +198,7 @@ def clean_po_dataframe(
     elif sku_f in {"HP 110A", "110A"}:
         df = df[df["SKU_CODE"] == "HP 110A"].copy()
 
-    # Compute empirical Lead Time (in days)
+    # Lead time di luar 0-45 hari dianggap salah input
     raw_lt = (df["DELIVERY_DATE_DT"] - df["PO_DATE_DT"]).dt.days
     df["LEAD_TIME_DAYS"] = np.where((raw_lt >= 0) & (raw_lt <= 45), raw_lt, np.nan)
 
@@ -230,11 +214,8 @@ def build_hierarchical_matrices(
     force_include_last_month: bool = True
 ) -> Dict[str, Any]:
     """
-    Memisahkan Completed Months vs bulan kalender aktif (kecuali force_include_last_month=True), lalu membentuk:
-    - national_monthly_df: Deret waktu bulanan Nasional (Top-Level)
-    - branch_monthly_matrix: Matriks [Bulan x 22 Cabang] dengan imputasi 0 untuk bulan tanpa PO
-    - branch_stats: Statistik historis & rata-rata Lead Time tiap cabang
-    - ongoing_month_info: Ringkasan realisasi bulan berjalan (jika ada)
+    Bentuk deret bulanan nasional, matriks bulan x cabang, dan statistik per cabang.
+    Bulan berjalan tidak ikut dilatih kecuali force_include_last_month=True.
     """
     if clean_df.empty:
         raise ValueError("Data bersih kosong setelah proses filtering.")
@@ -243,7 +224,7 @@ def build_hierarchical_matrices(
     last_ym = max_date.strftime("%Y-%m")
     current_ym = datetime.utcnow().strftime("%Y-%m")
 
-    # A calendar month still in progress is excluded from training, regardless of day-of-month.
+    # Bulan yang belum selesai tidak dipakai untuk training
     is_last_month_complete = force_include_last_month or last_ym < current_ym
 
     ongoing_df = pd.DataFrame()
@@ -258,7 +239,7 @@ def build_hierarchical_matrices(
     full_month_index = pd.date_range(start=min_month, end=max_month, freq="MS")
     full_ym_list = [d.strftime("%Y-%m") for d in full_month_index]
 
-    # Ensure all 22 canonical branches exist in the matrix
+    # Cabang tanpa transaksi tetap dimasukkan dengan nilai 0
     all_branches = sorted(list(set(BRANCH_METADATA.keys()) | set(clean_df["UNIT"].unique())))
 
     pivot = (
@@ -286,7 +267,6 @@ def build_hierarchical_matrices(
         "active_branches": active_branch_counts.values
     })
 
-    # Compute branch-level statistics (PO count, total qty, zero months, std demand, avg lead time)
     branch_po_counts = train_df.groupby("UNIT")["QTY"].count().to_dict()
     branch_lt_series = clean_df.groupby("UNIT")["LEAD_TIME_DAYS"].mean().to_dict()
     total_months_count = len(full_ym_list)
@@ -345,10 +325,7 @@ def build_hierarchical_matrices(
 
 
 def append_po_to_excel(record: Dict[str, Any], excel_path: str = DEFAULT_DATASET_PATH) -> Dict[str, Any]:
-    """
-    Menambahkan 1 transaksi PO baru dari form Website langsung ke file Excel master (DEPARO_MASTER_DATA.xlsx)
-    agar data tersimpan permanen untuk re-training berikutnya.
-    """
+    """Tambahkan satu PO baru ke file Excel master."""
     if not os.path.exists(excel_path):
         raise FileNotFoundError(f"File dataset tidak ditemukan: {excel_path}")
 
